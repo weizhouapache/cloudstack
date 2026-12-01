@@ -34,6 +34,7 @@ import org.junit.Test;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
+import java.util.Map;
 
 public class AgentManagerImplTest {
 
@@ -104,6 +105,15 @@ public class AgentManagerImplTest {
         int result = mgr.getTimeout(commands, timeout);
 
         Assert.assertEquals(50, result);
+    }
+
+    @Test
+    public void testGetTimeoutOfACommandUsesItsGranularTimeout() {
+        mgr._commandTimeouts = Map.of("ReadyCommand", 50);
+        ReadyCommand cmd = new ReadyCommand();
+        cmd.setWait(3600);
+
+        Assert.assertEquals(50, mgr.getTimeout(cmd));
     }
 
     @Test
