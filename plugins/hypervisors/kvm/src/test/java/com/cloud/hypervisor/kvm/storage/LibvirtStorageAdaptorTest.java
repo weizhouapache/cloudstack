@@ -22,7 +22,9 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.never;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -420,5 +422,59 @@ public class LibvirtStorageAdaptorTest {
         Assert.assertTrue(error.contains("rbd:cloudstack/vol-1:"));
         Assert.assertTrue(error.contains("rbd:cloudstack/vol-2:"));
         Assert.assertFalse(error.contains(CEPH_KEY));
+    }
+
+    private static final long OBJ = 4L << 20;
+
+    private static List<long[]> extents(long... offsetsAndLengths) {
+        List<long[]> extents = new ArrayList<>();
+        for (int i = 0; i < offsetsAndLengths.length; i += 2) {
+            extents.add(new long[] {offsetsAndLengths[i], offsetsAndLengths[i + 1]});
+        }
+        return extents;
+    }
+
+    private static List<String> asText(List<long[]> holes) {
+        List<String> text = new ArrayList<>();
+        holes.forEach(hole -> text.add(hole[0] + "+" + hole[1]));
+        return text;
+    }
+
+    @Test
+    public void testObjectsWithDataAreTheOnesTouchedByTheExtents() {
+        // an extent from 3M to 9M touches objects 0, 1 and 2, another one object 5; the one past the limit is ignored
+        List<long[]> extents = extents(5 * OBJ + 4096, 4096, 3L << 20, 6L << 20, 20 * OBJ, OBJ);
+        Assert.assertEquals(List.of(0L, 1L, 2L, 5L), LibvirtStorageAdaptor.getObjectsWithData(extents, OBJ, 16 * OBJ));
+        Assert.assertTrue(LibvirtStorageAdaptor.getObjectsWithData(new ArrayList<>(), OBJ, 16 * OBJ).isEmpty());
+        // the template ends 4K into object 1
+        Assert.assertEquals(List.of(0L, 1L), LibvirtStorageAdaptor.getObjectsWithData(extents(0, 4096, OBJ, 8192), OBJ, OBJ + 4096));
+    }
+
+    @Test
+    public void testZeroRunsAreFoundInsideAnObject() {
+        // sectors 0, 2, 5 and 7 hold data, sectors 1, 3-4 and 6 are zero: the zero ranges are inside the object, which is the case
+        // that rbd diff and rbd export cannot show
+        byte[] data = new byte[8 * 512];
+        data[0] = 1;
+        data[2 * 512 + 511] = 7;
+        data[5 * 512] = 1;
+        data[7 * 512 + 3] = 1;
+        Assert.assertEquals(List.of("1000+512", "2024+1024", "3560+512"), asText(LibvirtStorageAdaptor.getZeroRuns(data, data.length, 1000 - 512, 512)));
+    }
+
+    @Test
+    public void testZeroRunsOfAnAllZeroAndAnAllDataObject() {
+        byte[] data = new byte[4096];
+        Assert.assertEquals(List.of("4096+4096"), asText(LibvirtStorageAdaptor.getZeroRuns(data, data.length, 4096, 512)));
+        java.util.Arrays.fill(data, (byte) 1);
+        Assert.assertTrue(LibvirtStorageAdaptor.getZeroRuns(data, data.length, 0, 512).isEmpty());
+    }
+
+    @Test
+    public void testZeroRunsStopAtTheLengthAndKeepAPartialLastSector() {
+        // the template ends 700 bytes into the object, the last sector is partial
+        byte[] data = new byte[4096];
+        data[10] = 1;
+        Assert.assertEquals(List.of("512+188"), asText(LibvirtStorageAdaptor.getZeroRuns(data, 700, 0, 512)));
     }
 }

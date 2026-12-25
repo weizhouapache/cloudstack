@@ -18,6 +18,7 @@ package org.apache.cloudstack.utils.rbd;
 
 import com.cloud.utils.RbdUtils;
 import com.cloud.utils.exception.CloudRuntimeException;
+import com.cloud.utils.script.OutputInterpreter;
 import com.cloud.utils.script.Script;
 import org.apache.cloudstack.utils.cryptsetup.CryptSetup;
 import org.apache.cloudstack.utils.cryptsetup.KeyFile;
@@ -26,6 +27,9 @@ import org.apache.cloudstack.utils.qemu.QemuImg;
 import org.apache.cloudstack.utils.qemu.QemuImgException;
 import org.apache.cloudstack.utils.qemu.QemuImgFile;
 import org.apache.cloudstack.utils.qemu.QemuObject;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.libvirt.LibvirtException;
@@ -36,6 +40,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
@@ -180,6 +185,67 @@ public class RbdEncryption {
             script.add(cephKeyFilePath);
         }
         return script;
+    }
+
+    /**
+     * List the allocated extents of an RBD image, as {offset, length} pairs, with {@code rbd diff}: unlike
+     * the object map, it tells which parts of an object were written.
+     */
+    public List<long[]> listAllocatedExtents(String monHost, int monPort, String authUser, String authSecret,
+                                             String cephPool, String image) {
+        final String imageSpec = cephPool + "/" + image;
+        try (KeyFile cephKeyFile = new KeyFile(authSecret == null ? null : authSecret.getBytes(StandardCharsets.UTF_8))) {
+            final Script script = buildDiffScript(imageSpec, monSpec(monHost, monPort), authUser,
+                    cephKeyFile.isSet() ? cephKeyFile.toString() : null);
+            final OutputInterpreter.AllLinesParser parser = new OutputInterpreter.AllLinesParser();
+            final String result = script.execute(parser);
+            if (result != null) {
+                throw new CloudRuntimeException(String.format("Failed to list the allocated extents of RBD image %s: %s", imageSpec, result));
+            }
+            return parseDiffExtents(parser.getLines());
+        } catch (IOException ex) {
+            throw new CloudRuntimeException(String.format("Failed to list the allocated extents of RBD image %s", imageSpec), ex);
+        }
+    }
+
+    protected Script buildDiffScript(String imageSpec, String monSpec, String authUser, String cephKeyFilePath) {
+        final Script script = new Script(commandPath);
+        script.add("diff");
+        script.add("--format");
+        script.add("json");
+        script.add(imageSpec);
+        script.add("--mon-host");
+        script.add(monSpec);
+        if (authUser != null) {
+            script.add("--id");
+            script.add(authUser);
+        }
+        if (cephKeyFilePath != null) {
+            script.add("--keyfile");
+            script.add(cephKeyFilePath);
+        }
+        return script;
+    }
+
+    /**
+     * Parse the output of {@code rbd diff --format json}: {@code [{"offset":0,"length":4096,"exists":true},...]}.
+     * {@code Script} merges stderr into the output and rbd warns there (for example "did not load config file"),
+     * so the JSON is taken from the first line that starts with '['. Newer rbd prints "exists" as a string.
+     */
+    static List<long[]> parseDiffExtents(String output) {
+        final List<long[]> extents = new ArrayList<>();
+        final int start = output.startsWith("[") ? 0 : output.indexOf("\n[") + 1;
+        if (start < 0 || (start == 0 && !output.startsWith("["))) {
+            throw new CloudRuntimeException("No JSON found in the output of rbd diff: " + output);
+        }
+        final JsonArray array = JsonParser.parseString(output.substring(start)).getAsJsonArray();
+        for (JsonElement element : array) {
+            if (element.getAsJsonObject().has("exists") && !element.getAsJsonObject().get("exists").getAsBoolean()) {
+                continue;
+            }
+            extents.add(new long[] {element.getAsJsonObject().get("offset").getAsLong(), element.getAsJsonObject().get("length").getAsLong()});
+        }
+        return extents;
     }
 
     /**

@@ -163,4 +163,18 @@ public class RbdEncryptionTest {
                 "srcpool", "srcimg", null, null, "1.2.3.4", 6789, "cloudstack", "secret",
                 "cloudstack", "dst", "".getBytes(StandardCharsets.UTF_8), CryptSetup.LuksType.LUKS2));
     }
+
+    @Test
+    public void testParseDiffExtents() {
+        java.util.List<long[]> extents = RbdEncryption.parseDiffExtents(
+                "[{\"offset\":0,\"length\":4096,\"exists\":true},{\"offset\":8192,\"length\":512,\"exists\":false},{\"offset\":4194304,\"length\":65536,\"exists\":true}]");
+        org.junit.Assert.assertEquals(2, extents.size());
+        org.junit.Assert.assertArrayEquals(new long[] {0, 4096}, extents.get(0));
+        org.junit.Assert.assertArrayEquals(new long[] {4194304, 65536}, extents.get(1));
+        org.junit.Assert.assertTrue(RbdEncryption.parseDiffExtents("[]").isEmpty());
+        // rbd warnings are merged into the output before the JSON, and "exists" may be a string
+        extents = RbdEncryption.parseDiffExtents("did not load config file, using default settings.\n[{\"offset\":0,\"length\":4096,\"exists\":\"true\"},{\"offset\":4096,\"length\":4096,\"exists\":\"false\"}]");
+        org.junit.Assert.assertEquals(1, extents.size());
+        org.junit.Assert.assertArrayEquals(new long[] {0, 4096}, extents.get(0));
+    }
 }

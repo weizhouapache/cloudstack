@@ -31,8 +31,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 import com.cloud.agent.properties.AgentProperties;
@@ -107,6 +114,10 @@ public class LibvirtStorageAdaptor implements StorageAdaptor {
        up to 16 MiB, see getRbdLuks2HeaderSize(long). The image is made larger than the volume by the size of its
        header, so that the Instance sees the size of the volume, as it does on every other pool type. */
     private static final long LUKS2_HEADER_RESERVE_BYTES = 16L << 20; // 16 MiB
+    /* granularity of the zero ranges written over the holes of a template, see fillTemplateHoles */
+    private static final int TEMPLATE_HOLE_FILL_SECTOR = 512;
+    /* objects of a template read and filled at the same time, see fillTemplateHoles */
+    private static final int TEMPLATE_HOLE_FILL_THREADS = 8;
     /* libvirt's VIR_STORAGE_VOL_DELETE_WITH_SNAPSHOTS, not exposed as a constant by libvirt-java */
     private static final int VIR_STORAGE_VOL_DELETE_WITH_SNAPSHOTS = 2;
 
@@ -1711,7 +1722,8 @@ public class LibvirtStorageAdaptor implements StorageAdaptor {
      */
     private KVMPhysicalDisk createEncryptedRootCoWClone(KVMPhysicalDisk template, KVMStoragePool destPool,
             String newUuid, KVMPhysicalDisk disk, byte[] passphrase) {
-        String luksReservedSnapshotName = rbdTemplateSnapName + "-luks";
+        // not "-luks": templates prepared before the holes were filled carry a snapshot of that name which still has them
+        String luksReservedSnapshotName = rbdTemplateSnapName + "-luks2";
         Rados radosConnection = null;
         IoCTX ioContext = null;
         Rbd rbdClient = null;
@@ -1733,6 +1745,7 @@ public class LibvirtStorageAdaptor implements StorageAdaptor {
                 luksSnapshotSize = templateSize + getRbdLuks2HeaderSize(templateInfo.obj_size);
                 templateImage.resize(luksSnapshotSize);
                 try {
+                    fillTemplateHoles(templateImage, destPool, template.getName(), templateSize, templateInfo.obj_size);
                     templateImage.snapCreate(luksReservedSnapshotName);
                     templateImage.snapProtect(luksReservedSnapshotName);
                 } catch (RbdException e) {
@@ -1781,6 +1794,107 @@ public class LibvirtStorageAdaptor implements StorageAdaptor {
         }
         disk.setQemuEncryptFormat(QemuObject.EncryptFormat.LUKS2);
         return disk;
+    }
+
+    /**
+     * Write explicit zeros over the zero ranges of the objects of the template that exist, so the snapshot encrypted
+     * roots are cloned from has no hole inside an object: the first write of a guest copies up the object around it,
+     * and a hole of the parent ends up in the clone as zeros that the encryption layer decrypts into garbage
+     * (for example the bitmap of an unused ext4 block group). The holes inside an object cannot be listed: rbd diff
+     * and rbd export report whole objects, so each object is read and its zero ranges are written. Objects that do
+     * not exist are left alone, and so is everything that is not zero, so the template stays as thin as it can.
+     *
+     * @param templateSize size of the template, without the room for the encryption header: nothing is touched past it
+     */
+    private void fillTemplateHoles(RbdImage templateImage, KVMStoragePool destPool, String templateName,
+            long templateSize, long objectSize) throws RbdException {
+        List<long[]> extents = new RbdEncryption().listAllocatedExtents(destPool.getSourceHost(), destPool.getSourcePort(),
+                destPool.getAuthUserName(), destPool.getAuthSecret(), destPool.getSourceDir(), templateName);
+        List<Long> objects = getObjectsWithData(extents, objectSize, templateSize);
+        // the objects are independent and each one costs a read and some writes of the cluster: do several at a time
+        byte[] zeros = new byte[(int) objectSize];
+        AtomicLong filled = new AtomicLong();
+        int threads = Math.max(1, Math.min(TEMPLATE_HOLE_FILL_THREADS, objects.size()));
+        ExecutorService executor = Executors.newFixedThreadPool(threads);
+        try {
+            List<Future<Void>> futures = new ArrayList<>();
+            for (long object : objects) {
+                futures.add(executor.submit((Callable<Void>) () -> {
+                    fillObjectHoles(templateImage, templateName, object, templateSize, objectSize, zeros, filled);
+                    return null;
+                }));
+            }
+            for (Future<Void> future : futures) {
+                future.get();
+            }
+        } catch (ExecutionException e) {
+            throw e.getCause() instanceof RbdException ? (RbdException) e.getCause() : new RbdException(e.getCause().getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RbdException("Interrupted while filling the holes of template " + templateName);
+        } finally {
+            executor.shutdownNow();
+        }
+        logger.debug("Wrote {} bytes of zeros over the zero ranges of {} object(s) of template {}", filled.get(), objects.size(), templateName);
+    }
+
+    private void fillObjectHoles(RbdImage templateImage, String templateName, long object, long templateSize, long objectSize,
+            byte[] zeros, AtomicLong filled) throws RbdException {
+        long start = object * objectSize;
+        int length = (int) Math.min(objectSize, templateSize - start);
+        byte[] data = new byte[length];
+        int read = 0;
+        while (read < length) {
+            byte[] buffer = new byte[length - read];
+            int count = templateImage.read(start + read, buffer, buffer.length);
+            if (count <= 0) {
+                throw new RbdException(String.format("Failed to read %s at %d: %d", templateName, start + read, count));
+            }
+            System.arraycopy(buffer, 0, data, read, count);
+            read += count;
+        }
+        for (long[] run : getZeroRuns(data, length, start, TEMPLATE_HOLE_FILL_SECTOR)) {
+            templateImage.write(zeros, run[0], (int) run[1]);
+            filled.addAndGet(run[1]);
+        }
+    }
+
+    /** Returns the indexes of the objects that hold data according to the {offset, length} {@code extents} of an image, below {@code limit}. */
+    static List<Long> getObjectsWithData(List<long[]> extents, long objectSize, long limit) {
+        TreeSet<Long> objects = new TreeSet<>();
+        for (long[] extent : extents) {
+            long end = Math.min(extent[0] + extent[1], limit);
+            for (long object = extent[0] / objectSize; object * objectSize < end; object++) {
+                objects.add(object);
+            }
+        }
+        return new ArrayList<>(objects);
+    }
+
+    /**
+     * Returns the {offset, length} of the ranges of {@code data} that are zero, as runs of whole {@code sector}s
+     * ({@code length} may end in a partial sector); {@code base} is the offset of {@code data} in the image.
+     */
+    static List<long[]> getZeroRuns(byte[] data, int length, long base, int sector) {
+        List<long[]> runs = new ArrayList<>();
+        int runStart = -1;
+        for (int sectorStart = 0; sectorStart < length; sectorStart += sector) {
+            int sectorEnd = Math.min(sectorStart + sector, length);
+            boolean zero = true;
+            for (int i = sectorStart; i < sectorEnd && zero; i++) {
+                zero = data[i] == 0;
+            }
+            if (zero && runStart < 0) {
+                runStart = sectorStart;
+            } else if (!zero && runStart >= 0) {
+                runs.add(new long[] {base + runStart, sectorStart - runStart});
+                runStart = -1;
+            }
+        }
+        if (runStart >= 0) {
+            runs.add(new long[] {base + runStart, length - runStart});
+        }
+        return runs;
     }
 
     private static RbdSnapInfo findRbdSnapshot(RbdImage image, String snapshotName) throws RbdException {
