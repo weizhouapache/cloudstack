@@ -1095,6 +1095,59 @@ def parse_network_rules(rules):
     return ret
 
 
+def remove_conntrack_exemptions():
+    """
+    Hosts upgraded from 4.23.0.0 may still have the NOTRACK rules (and the ipsets)
+    which were added by the "conntrack only if needed" change, which has been reverted.
+    Connections of the instances in these ipsets are not tracked, so the
+    "RELATED,ESTABLISHED" rules never match them.
+    """
+    for tool in ['iptables', 'ip6tables']:
+        try:
+            raw_rules = execute(tool + " -t raw -S PREROUTING")
+        except:
+            continue
+        for rule in raw_rules.split('\n'):
+            if rule.startswith('-A PREROUTING') and 'NOTRACK' in rule and 'cs_notrack' in rule:
+                try:
+                    execute(tool + " -t raw " + rule.replace('-A', '-D', 1))
+                except:
+                    logging.debug("Failed to remove the rule: " + rule)
+
+    for ipsetname in ['cs_notrack', 'cs_notrack6']:
+        try:
+            execute("ipset -! destroy " + ipsetname)
+        except:
+            logging.debug("Failed to destroy the ipset " + ipsetname)
+
+
+def restore_default_chain_layout(vm_name):
+    """
+    The default chain (i-x-y-def) of an instance started on 4.23.0.0 accepts the established
+    connections only with the physdev matches, and drops the rest of the traffic at the end.
+    The rules of the instance chains, which are programmed by this script, expect the
+    "RELATED,ESTABLISHED" rule at the beginning of the default chain, and the traffic to
+    be returned from the instance chains to the default chain.
+    """
+    vmchain_default = '-'.join(iptables_chain_name(vm_name).split('-')[:-1]) + "-def"
+    old_rule = re.compile(r'^-A %s (-m physdev --physdev-(in|out) \S+ --physdev-is-bridged '
+                          r'(-m state --state (RELATED,ESTABLISHED|ESTABLISHED,RELATED) -j ACCEPT|-j DROP))$'
+                          % re.escape(vmchain_default))
+    for tool in ['iptables', 'ip6tables']:
+        try:
+            rules = execute("%s-save | grep -- '^-A %s '" % (tool, vmchain_default)).split('\n')
+        except:
+            continue
+        old_rules = [rule for rule in rules if old_rule.match(rule)]
+        if not old_rules:
+            continue
+        logging.debug("Restoring the default chain %s (%s) to the layout before 4.23.0.0" % (vmchain_default, tool))
+        for rule in old_rules:
+            execute(tool + " " + rule.replace('-A', '-D', 1))
+        if "-A %s -m state --state RELATED,ESTABLISHED -j ACCEPT" % vmchain_default not in rules:
+            execute("%s -I %s 1 -m state --state RELATED,ESTABLISHED -j ACCEPT" % (tool, vmchain_default))
+
+
 def add_network_rules(vm_name, vm_id, vm_ip, vm_ip6, signature, seqno, vmMac, rules, vif, brname, sec_ips):
     try:
         vmName = vm_name
@@ -1112,6 +1165,9 @@ def add_network_rules(vm_name, vm_id, vm_ip, vm_ip6, signature, seqno, vmMac, ru
             lines = rules.split(';')[:-1]
 
         logging.debug("programming network rules for IP: " + vm_ip + " vmname=%s", vm_name)
+
+        remove_conntrack_exemptions()
+        restore_default_chain_layout(vm_name)
 
         egress_chain_name(vm_name)
         vmchain = iptables_chain_name(vm_name)
